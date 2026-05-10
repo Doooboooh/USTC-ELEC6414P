@@ -2,6 +2,7 @@ import argparse
 import json
 import math
 import random
+import time
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -204,6 +205,7 @@ class LSTMPoetryModel(nn.Module):
     def __init__(self, vocab_size, embed_dim, hidden_dim, num_layers, pad_id, dropout):
         super().__init__()
         self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=pad_id)
+        self.residual_proj = nn.Linear(embed_dim, hidden_dim)
         self.lstm = nn.LSTM(
             input_size=embed_dim,
             hidden_size=hidden_dim,
@@ -216,8 +218,10 @@ class LSTMPoetryModel(nn.Module):
 
     def forward(self, x):
         x = self.embedding(x)
+        residual = self.residual_proj(x)
         output, _ = self.lstm(x)
         output = self.dropout(output)
+        output = output + residual
         logits = self.fc(output)
         return logits
 
@@ -324,17 +328,29 @@ def plot_loss_curves(train_losses, test_losses, save_path):
 
 def train(model, train_loader, test_loader, args, vocab_size, device):
     criterion = nn.CrossEntropyLoss(ignore_index=args.pad_id)
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    total_training_steps = args.epochs * max(len(train_loader), 1)
+    warmup_steps = int(total_training_steps * args.warmup_ratio)
+
+    def lr_lambda(current_step):
+        if warmup_steps > 0 and current_step < warmup_steps:
+            return float(current_step + 1) / float(max(1, warmup_steps))
+        progress = (current_step - warmup_steps) / float(max(1, total_training_steps - warmup_steps))
+        return max(args.min_lr_ratio, 0.5 * (1.0 + math.cos(math.pi * progress)))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
     train_losses = []
     test_losses = []
     best_test_loss = float("inf")
     best_epoch = 0
     patience_counter = 0
+    global_step = 0
 
     for epoch in range(1, args.epochs + 1):
+        epoch_start_time = time.time()
         model.train()
         total_loss = 0.0
-        for x, y in train_loader:
+        for batch_idx, (x, y) in enumerate(train_loader, start=1):
             x = x.to(device)
             y = y.to(device)
 
@@ -344,14 +360,28 @@ def train(model, train_loader, test_loader, args, vocab_size, device):
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
+            scheduler.step()
 
             total_loss += loss.item()
+            global_step += 1
+
+            if args.log_interval > 0 and batch_idx % args.log_interval == 0:
+                current_lr = optimizer.param_groups[0]["lr"]
+                print(
+                    f"Epoch {epoch:02d} | batch {batch_idx:04d}/{len(train_loader):04d} "
+                    f"| loss: {loss.item():.4f} | lr: {current_lr:.6e}"
+                )
 
         train_loss = total_loss / max(len(train_loader), 1)
         test_loss = evaluate(model, test_loader, criterion, device, vocab_size)
         train_losses.append(train_loss)
         test_losses.append(test_loss)
-        print(f"Epoch {epoch:02d} | train loss: {train_loss:.4f} | test loss: {test_loss:.4f}")
+        current_lr = optimizer.param_groups[0]["lr"]
+        epoch_time = time.time() - epoch_start_time
+        print(
+            f"Epoch {epoch:02d} | train loss: {train_loss:.4f} | test loss: {test_loss:.4f} "
+            f"| lr: {current_lr:.6e} | time: {epoch_time:.1f}s"
+        )
 
         if test_loss < best_test_loss - args.min_delta:
             best_test_loss = test_loss
@@ -380,7 +410,15 @@ def generate(model, prompt, stoi, itos, args, device, max_new_tokens=60):
         with torch.no_grad():
             logits = model(x)
         next_token_logits = logits[:, -1, :]
-        next_id = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+        temperature = max(args.temperature, 1e-5)
+        next_token_logits = next_token_logits / temperature
+        if args.top_k > 0:
+            top_k = min(args.top_k, next_token_logits.size(-1))
+            topk_values, _ = torch.topk(next_token_logits, top_k, dim=-1)
+            min_topk = topk_values[:, -1].unsqueeze(-1)
+            next_token_logits = next_token_logits.masked_fill(next_token_logits < min_topk, float("-inf"))
+        probs = torch.softmax(next_token_logits, dim=-1)
+        next_id = torch.multinomial(probs, num_samples=1)
         x = torch.cat([x, next_id], dim=1)
         if next_id.item() == stoi[EOS_TOKEN]:
             break
@@ -395,6 +433,9 @@ def parse_args():
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=1e-2)
+    parser.add_argument("--warmup-ratio", type=float, default=0.05)
+    parser.add_argument("--min-lr-ratio", type=float, default=0.1)
     parser.add_argument("--embed-dim", type=int, default=128)
     parser.add_argument("--hidden-dim", type=int, default=256)
     parser.add_argument("--ff-dim", type=int, default=512)
@@ -404,14 +445,18 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--prompt", type=str, default="春")
     parser.add_argument("--generate-len", type=int, default=60)
+    parser.add_argument("--temperature", type=float, default=0.8)
+    parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument("--loss-plot", type=str, default="loss_curve.png")
     parser.add_argument("--checkpoint-path", type=str, default="best_model.pt")
     parser.add_argument("--patience", type=int, default=3)
     parser.add_argument("--min-delta", type=float, default=1e-4)
+    parser.add_argument("--log-interval", type=int, default=100)
     parser.add_argument("--allowed-line-lengths", type=str, default="5,7")
     parser.add_argument("--allowed-forms", type=str, default="4,8")
     parser.add_argument("--target-line-length", type=int, default=5)
     parser.add_argument("--target-form", type=int, default=4)
+    parser.add_argument("--multitask", action="store_true", help="Use mixed task training instead of single target task training.")
     return parser.parse_args()
 
 
@@ -429,6 +474,16 @@ def main():
         raise ValueError("patience 必须大于 0")
     if args.min_delta < 0:
         raise ValueError("min_delta 不能小于 0")
+    if args.temperature <= 0:
+        raise ValueError("temperature 必须大于 0")
+    if args.top_k < 0:
+        raise ValueError("top_k 不能小于 0")
+    if not 0 <= args.warmup_ratio < 1:
+        raise ValueError("warmup_ratio 必须在 [0, 1) 范围内")
+    if not 0 < args.min_lr_ratio <= 1:
+        raise ValueError("min_lr_ratio 必须在 (0, 1] 范围内")
+    if args.log_interval < 0:
+        raise ValueError("log_interval 不能小于 0")
     allowed_lengths = {int(x) for x in args.allowed_line_lengths.split(",") if x.strip()}
     allowed_forms = {int(x) for x in args.allowed_forms.split(",") if x.strip()}
     if not allowed_lengths.issubset({5, 7}):
@@ -445,6 +500,12 @@ def main():
         raise ValueError("target_form 必须包含在 allowed_forms 中")
     args.length_token = LEN5_TOKEN if args.target_line_length == 5 else LEN7_TOKEN
     args.form_token = JUEJU_TOKEN if args.target_form == 4 else LUSHI_TOKEN
+    if args.multitask:
+        active_lengths = allowed_lengths
+        active_forms = allowed_forms
+    else:
+        active_lengths = {args.target_line_length}
+        active_forms = {args.target_form}
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("使用设备:", device)
@@ -459,9 +520,13 @@ def main():
     print("词表大小:", vocab_size)
     print("词表示例:", chars[:20])
 
-    filtered_poems, skipped_count = filter_poems(data, allowed_lengths, allowed_forms)
+    filtered_poems, skipped_count = filter_poems(data, active_lengths, active_forms)
     print("过滤后保留诗词数:", len(filtered_poems))
     print("过滤掉的诗词数:", skipped_count)
+    if args.multitask:
+        print(f"训练模式: 混合任务 | line_lengths={sorted(active_lengths)} | forms={sorted(active_forms)}")
+    else:
+        print(f"训练模式: 单任务 | {args.target_line_length}言 {args.target_form}句")
     sequences = build_sequences(filtered_poems, stoi)
     random.shuffle(sequences)
 
