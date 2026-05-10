@@ -168,19 +168,13 @@ def build_sequences(filtered_poems, stoi):
 
 
 class PoetryDataset(Dataset):
-    def __init__(self, sequences, block_size, stride, pad_id):
+    def __init__(self, sequences, pad_id):
         self.samples = []
-        self.block_size = block_size
-        self.stride = stride
         self.pad_id = pad_id
         for ids in sequences:
             if len(ids) < 2:
                 continue
-            for start in range(0, len(ids) - 1, stride):
-                chunk = ids[start : start + block_size + 1]
-                if len(chunk) < 2:
-                    continue
-                self.samples.append(chunk)
+            self.samples.append(ids)
 
     def __len__(self):
         return len(self.samples)
@@ -294,7 +288,7 @@ def build_model(args, vocab_size, pad_id):
         ff_dim=args.ff_dim,
         pad_id=pad_id,
         dropout=args.dropout,
-        max_len=args.block_size + 1,
+        max_len=args.max_seq_len,
     )
 
 
@@ -383,9 +377,8 @@ def generate(model, prompt, stoi, itos, args, device, max_new_tokens=60):
     x = torch.tensor(ids, dtype=torch.long, device=device).unsqueeze(0)
 
     for _ in range(max_new_tokens):
-        x_cond = x[:, -args.block_size :]
         with torch.no_grad():
-            logits = model(x_cond)
+            logits = model(x)
         next_token_logits = logits[:, -1, :]
         next_id = torch.argmax(next_token_logits, dim=-1, keepdim=True)
         x = torch.cat([x, next_id], dim=1)
@@ -398,10 +391,8 @@ def generate(model, prompt, stoi, itos, args, device, max_new_tokens=60):
 def parse_args():
     parser = argparse.ArgumentParser(description="Train a poetry generator with LSTM or Transformer.")
     parser.add_argument("--model", choices=["lstm", "transformer"], default="lstm")
-    parser.add_argument("--data-dir", type=str, default="data")
+    parser.add_argument("--data-dir", type=str, default="data/simple/poet")
     parser.add_argument("--batch-size", type=int, default=64)
-    parser.add_argument("--block-size", type=int, default=64)
-    parser.add_argument("--stride", type=int, default=16)
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--embed-dim", type=int, default=128)
@@ -477,15 +468,15 @@ def main():
     split_idx = int(len(sequences) * 0.8)
     train_sequences = sequences[:split_idx]
     test_sequences = sequences[split_idx:]
+    if not train_sequences or not test_sequences:
+        raise ValueError("过滤后的数据不足以划分训练集和测试集，请检查数据目录或过滤条件。")
 
     pad_id = stoi[PAD_TOKEN]
     args.pad_id = pad_id
+    args.max_seq_len = max(len(seq) for seq in sequences)
 
-    if args.stride <= 0:
-        raise ValueError("stride 必须大于 0")
-
-    train_dataset = PoetryDataset(train_sequences, args.block_size, args.stride, pad_id)
-    test_dataset = PoetryDataset(test_sequences, args.block_size, args.stride, pad_id)
+    train_dataset = PoetryDataset(train_sequences, pad_id)
+    test_dataset = PoetryDataset(test_sequences, pad_id)
     print("训练样本数:", len(train_dataset))
     print("测试样本数:", len(test_dataset))
 
