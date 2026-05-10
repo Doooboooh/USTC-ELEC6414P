@@ -1,0 +1,379 @@
+import argparse
+import json
+import math
+import random
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, Dataset
+
+
+PAD_TOKEN = "<PAD>"
+BOS_TOKEN = "<BOS>"
+EOS_TOKEN = "<EOS>"
+UNK_TOKEN = "<UNK>"
+SPECIAL_TOKENS = [PAD_TOKEN, BOS_TOKEN, EOS_TOKEN, UNK_TOKEN]
+
+
+def list_files(path: Path):
+    file_list = sorted(path.glob("*.json"))
+    print("读取数据文件:")
+    for item in file_list:
+        print(item)
+    return file_list
+
+
+def load_data(file_paths: list[Path]):
+    data = []
+    for file_path in file_paths:
+        data.extend(json.loads(file_path.read_text(encoding="utf-8")))
+    return data
+
+
+def build_vocab(data:list):
+    chars = set()
+    for poet in data:
+        for sentence in poet["paragraphs"]:
+            chars.update(sentence)
+    chars = SPECIAL_TOKENS + sorted(chars)
+    stoi = {ch: i for i, ch in enumerate(chars)}
+    itos = {i: ch for i, ch in enumerate(chars)}
+    return chars, stoi, itos
+
+
+def encode_text(text, stoi):
+    unk_id = stoi[UNK_TOKEN]
+    return [stoi.get(ch, unk_id) for ch in text]
+
+
+def decode_ids(ids, itos):
+    special_tokens = set(SPECIAL_TOKENS)
+    return "".join(itos[idx] for idx in ids if itos[idx] not in special_tokens)
+
+
+def build_sequences(data, stoi):
+    sequences = []
+    bos = BOS_TOKEN
+    eos = EOS_TOKEN
+    for poet in data:
+        text = "".join(poet["paragraphs"]).strip()
+        if not text:
+            continue
+        ids = encode_text(bos + text + eos, stoi)
+        sequences.append(ids)
+    return sequences
+
+
+class PoetryDataset(Dataset):
+    def __init__(self, sequences, block_size, stride, pad_id):
+        self.samples = []
+        self.block_size = block_size
+        self.stride = stride
+        self.pad_id = pad_id
+        for ids in sequences:
+            if len(ids) < 2:
+                continue
+            for start in range(0, len(ids) - 1, stride):
+                chunk = ids[start : start + block_size + 1]
+                if len(chunk) < 2:
+                    continue
+                self.samples.append(chunk)
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        chunk = self.samples[idx]
+        x = chunk[:-1]
+        y = chunk[1:]
+        return torch.tensor(x, dtype=torch.long), torch.tensor(y, dtype=torch.long)
+
+
+def collate_batch(batch, pad_id):
+    xs, ys = zip(*batch)
+    max_len = max(x.size(0) for x in xs)
+
+    padded_x = []
+    padded_y = []
+    for x, y in zip(xs, ys):
+        pad_len = max_len - x.size(0)
+        padded_x.append(torch.cat([x, torch.full((pad_len,), pad_id, dtype=torch.long)]))
+        padded_y.append(torch.cat([y, torch.full((pad_len,), pad_id, dtype=torch.long)]))
+
+    return torch.stack(padded_x), torch.stack(padded_y)
+
+
+class LSTMPoetryModel(nn.Module):
+    def __init__(self, vocab_size, embed_dim, hidden_dim, num_layers, pad_id, dropout):
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=pad_id)
+        self.lstm = nn.LSTM(
+            input_size=embed_dim,
+            hidden_size=hidden_dim,
+            num_layers=num_layers,
+            batch_first=True,
+            dropout=dropout if num_layers > 1 else 0.0,
+        )
+        self.dropout = nn.Dropout(dropout)
+        self.fc = nn.Linear(hidden_dim, vocab_size)
+
+    def forward(self, x):
+        x = self.embedding(x)
+        output, _ = self.lstm(x)
+        output = self.dropout(output)
+        logits = self.fc(output)
+        return logits
+
+
+class PositionalEncoding(nn.Module):
+    def __init__(self, d_model, max_len=512):
+        super().__init__()
+        pe = torch.zeros(max_len, d_model)
+        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
+        div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model))
+        pe[:, 0::2] = torch.sin(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term)
+        pe = pe.unsqueeze(0)
+        self.register_buffer("pe", pe)
+
+    def forward(self, x):
+        return x + self.pe[:, : x.size(1)]
+
+
+class TransformerPoetryModel(nn.Module):
+    def __init__(self, vocab_size, embed_dim, num_heads, num_layers, ff_dim, pad_id, dropout, max_len):
+        super().__init__()
+        self.pad_id = pad_id
+        self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=pad_id)
+        self.pos_encoding = PositionalEncoding(embed_dim, max_len=max_len)
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=embed_dim,
+            nhead=num_heads,
+            dim_feedforward=ff_dim,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        self.dropout = nn.Dropout(dropout)
+        self.fc = nn.Linear(embed_dim, vocab_size)
+
+    def forward(self, x):
+        seq_len = x.size(1)
+        causal_mask = torch.triu(
+            torch.full((seq_len, seq_len), float("-inf"), device=x.device),
+            diagonal=1,
+        )
+        key_padding_mask = x.eq(self.pad_id)
+        x = self.embedding(x) * math.sqrt(self.embedding.embedding_dim)
+        x = self.pos_encoding(x)
+        x = self.dropout(x)
+        output = self.transformer(x, mask=causal_mask, src_key_padding_mask=key_padding_mask)
+        logits = self.fc(output)
+        return logits
+
+
+def build_model(args, vocab_size, pad_id):
+    if args.model == "lstm":
+        return LSTMPoetryModel(
+            vocab_size=vocab_size,
+            embed_dim=args.embed_dim,
+            hidden_dim=args.hidden_dim,
+            num_layers=args.num_layers,
+            pad_id=pad_id,
+            dropout=args.dropout,
+        )
+
+    return TransformerPoetryModel(
+        vocab_size=vocab_size,
+        embed_dim=args.embed_dim,
+        num_heads=args.num_heads,
+        num_layers=args.num_layers,
+        ff_dim=args.ff_dim,
+        pad_id=pad_id,
+        dropout=args.dropout,
+        max_len=args.block_size + 1,
+    )
+
+
+def evaluate(model, dataloader, criterion, device, vocab_size):
+    model.eval()
+    total_loss = 0.0
+    total_steps = 0
+    with torch.no_grad():
+        for x, y in dataloader:
+            x = x.to(device)
+            y = y.to(device)
+            logits = model(x)
+            loss = criterion(logits.reshape(-1, vocab_size), y.reshape(-1))
+            total_loss += loss.item()
+            total_steps += 1
+    return total_loss / max(total_steps, 1)
+
+
+def plot_loss_curves(train_losses, test_losses, save_path):
+    epochs = range(1, len(train_losses) + 1)
+    plt.figure(figsize=(8, 5))
+    plt.plot(epochs, train_losses, marker="o", label="train loss")
+    plt.plot(epochs, test_losses, marker="s", label="test loss")
+    plt.xlabel("Epoch")
+    plt.ylabel("Loss")
+    plt.title("Training Curve")
+    plt.legend()
+    plt.grid(True, linestyle="--", alpha=0.5)
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=200)
+    plt.close()
+
+
+def train(model, train_loader, test_loader, args, vocab_size, device):
+    criterion = nn.CrossEntropyLoss(ignore_index=args.pad_id)
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    train_losses = []
+    test_losses = []
+
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        total_loss = 0.0
+        for x, y in train_loader:
+            x = x.to(device)
+            y = y.to(device)
+
+            optimizer.zero_grad()
+            logits = model(x)
+            loss = criterion(logits.reshape(-1, vocab_size), y.reshape(-1))
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+
+            total_loss += loss.item()
+
+        train_loss = total_loss / max(len(train_loader), 1)
+        test_loss = evaluate(model, test_loader, criterion, device, vocab_size)
+        train_losses.append(train_loss)
+        test_losses.append(test_loss)
+        print(f"Epoch {epoch:02d} | train loss: {train_loss:.4f} | test loss: {test_loss:.4f}")
+
+    return train_losses, test_losses
+
+
+def generate(model, prompt, stoi, itos, args, device, max_new_tokens=60):
+    model.eval()
+    ids = encode_text(BOS_TOKEN + prompt, stoi)
+    x = torch.tensor(ids, dtype=torch.long, device=device).unsqueeze(0)
+
+    for _ in range(max_new_tokens):
+        x_cond = x[:, -args.block_size :]
+        with torch.no_grad():
+            logits = model(x_cond)
+        next_token_logits = logits[:, -1, :]
+        next_id = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+        x = torch.cat([x, next_id], dim=1)
+        if next_id.item() == stoi[EOS_TOKEN]:
+            break
+
+    return decode_ids(x[0].tolist(), itos)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Train a poetry generator with LSTM or Transformer.")
+    parser.add_argument("--model", choices=["lstm", "transformer"], default="lstm")
+    parser.add_argument("--data-dir", type=str, default="data")
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--block-size", type=int, default=64)
+    parser.add_argument("--stride", type=int, default=16)
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--embed-dim", type=int, default=128)
+    parser.add_argument("--hidden-dim", type=int, default=256)
+    parser.add_argument("--ff-dim", type=int, default=512)
+    parser.add_argument("--num-layers", type=int, default=2)
+    parser.add_argument("--num-heads", type=int, default=4)
+    parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--prompt", type=str, default="春")
+    parser.add_argument("--generate-len", type=int, default=60)
+    parser.add_argument("--loss-plot", type=str, default="loss_curve.png")
+    return parser.parse_args()
+
+
+def set_seed(seed):
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def main():
+    args = parse_args()
+    set_seed(args.seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print("使用设备:", device)
+
+    data_dir = Path(args.data_dir)
+    data_file_list = list_files(data_dir)
+    data = load_data(data_file_list)
+    print("诗词总数:", len(data))
+
+    chars, stoi, itos = build_vocab(data)
+    vocab_size = len(chars)
+    print("词表大小:", vocab_size)
+    print("词表示例:", chars[:20])
+
+    sequences = build_sequences(data, stoi)
+    random.shuffle(sequences)
+
+    split_idx = int(len(sequences) * 0.8)
+    train_sequences = sequences[:split_idx]
+    test_sequences = sequences[split_idx:]
+
+    pad_id = stoi[PAD_TOKEN]
+    args.pad_id = pad_id
+
+    if args.stride <= 0:
+        raise ValueError("stride 必须大于 0")
+
+    train_dataset = PoetryDataset(train_sequences, args.block_size, args.stride, pad_id)
+    test_dataset = PoetryDataset(test_sequences, args.block_size, args.stride, pad_id)
+    print("训练样本数:", len(train_dataset))
+    print("测试样本数:", len(test_dataset))
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        collate_fn=lambda batch: collate_batch(batch, pad_id),
+    )
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        collate_fn=lambda batch: collate_batch(batch, pad_id),
+    )
+    print("训练 batch 数:", len(train_loader))
+    print("测试 batch 数:", len(test_loader))
+
+    model = build_model(args, vocab_size, pad_id).to(device)
+    print(model)
+
+    train_losses, test_losses = train(model, train_loader, test_loader, args, vocab_size, device)
+    plot_loss_curves(train_losses, test_losses, args.loss_plot)
+    print("loss 曲线已保存到:", Path(args.loss_plot).resolve())
+
+    sample = generate(
+        model=model,
+        prompt=args.prompt,
+        stoi=stoi,
+        itos=itos,
+        args=args,
+        device=device,
+        max_new_tokens=args.generate_len,
+    )
+    print("生成结果:")
+    print(sample)
+
+
+if __name__ == "__main__":
+    main()
