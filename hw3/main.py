@@ -14,7 +14,22 @@ PAD_TOKEN = "<PAD>"
 BOS_TOKEN = "<BOS>"
 EOS_TOKEN = "<EOS>"
 UNK_TOKEN = "<UNK>"
-SPECIAL_TOKENS = [PAD_TOKEN, BOS_TOKEN, EOS_TOKEN, UNK_TOKEN]
+LEN5_TOKEN = "<LEN5>"
+LEN7_TOKEN = "<LEN7>"
+JUEJU_TOKEN = "<JUEJU>"
+LUSHI_TOKEN = "<LUSHI>"
+SPECIAL_TOKENS = [
+    PAD_TOKEN,
+    BOS_TOKEN,
+    EOS_TOKEN,
+    UNK_TOKEN,
+    LEN5_TOKEN,
+    LEN7_TOKEN,
+    JUEJU_TOKEN,
+    LUSHI_TOKEN,
+]
+
+PUNCTUATION = "，。！？；、"
 
 
 def list_files(path: Path):
@@ -32,7 +47,76 @@ def load_data(file_paths: list[Path]):
     return data
 
 
-def build_vocab(data:list):
+def normalize_line(line):
+    return "".join(ch for ch in line if ch not in PUNCTUATION and not ch.isspace())
+
+
+def split_clauses(line):
+    clauses = []
+    current = []
+    for ch in line:
+        if ch in PUNCTUATION:
+            clause = "".join(current).strip()
+            if clause:
+                clauses.append(clause)
+            current = []
+        elif not ch.isspace():
+            current.append(ch)
+    clause = "".join(current).strip()
+    if clause:
+        clauses.append(clause)
+    return clauses
+
+
+def infer_poem_attributes(paragraphs):
+    line_infos = []
+    for line in paragraphs:
+        clauses = split_clauses(line)
+        if not clauses:
+            continue
+        clause_lengths = [len(clause) for clause in clauses]
+        if len(set(clause_lengths)) != 1:
+            return None
+        half_line_length = clause_lengths[0]
+        if half_line_length not in {5, 7}:
+            return None
+        line_infos.append(
+            {
+                "text": line.strip(),
+                "clauses": clauses,
+                "half_line_length": half_line_length,
+                "full_line_length": sum(clause_lengths),
+            }
+        )
+
+    if not line_infos:
+        return None
+
+    line_lengths = [info["half_line_length"] for info in line_infos]
+    if len(set(line_lengths)) != 1:
+        return None
+
+    line_length = line_lengths[0]
+    length_token = LEN5_TOKEN if line_length == 5 else LEN7_TOKEN
+
+    line_count = len(line_infos)
+    if line_count == 4:
+        form_token = JUEJU_TOKEN
+    elif line_count == 8:
+        form_token = LUSHI_TOKEN
+    else:
+        return None
+
+    return {
+        "clean_lines": [normalize_line(info["text"]) for info in line_infos],
+        "line_length": line_length,
+        "line_count": line_count,
+        "length_token": length_token,
+        "form_token": form_token,
+    }
+
+
+def build_vocab(data: list):
     chars = set()
     for poet in data:
         for sentence in poet["paragraphs"]:
@@ -43,9 +127,9 @@ def build_vocab(data:list):
     return chars, stoi, itos
 
 
-def encode_text(text, stoi):
+def encode_tokens(tokens, stoi):
     unk_id = stoi[UNK_TOKEN]
-    return [stoi.get(ch, unk_id) for ch in text]
+    return [stoi.get(token, unk_id) for token in tokens]
 
 
 def decode_ids(ids, itos):
@@ -53,15 +137,32 @@ def decode_ids(ids, itos):
     return "".join(itos[idx] for idx in ids if itos[idx] not in special_tokens)
 
 
-def build_sequences(data, stoi):
-    sequences = []
-    bos = BOS_TOKEN
-    eos = EOS_TOKEN
+def filter_poems(data, allowed_lengths, allowed_forms):
+    filtered = []
+    skipped = 0
     for poet in data:
+        attrs = infer_poem_attributes(poet["paragraphs"])
+        if attrs is None:
+            skipped += 1
+            continue
+        if attrs["line_length"] not in allowed_lengths:
+            skipped += 1
+            continue
+        if attrs["line_count"] not in allowed_forms:
+            skipped += 1
+            continue
+        filtered.append((poet, attrs))
+    return filtered, skipped
+
+
+def build_sequences(filtered_poems, stoi):
+    sequences = []
+    for poet, attrs in filtered_poems:
         text = "".join(poet["paragraphs"]).strip()
         if not text:
             continue
-        ids = encode_text(bos + text + eos, stoi)
+        tokens = [BOS_TOKEN, attrs["form_token"], attrs["length_token"], *list(text), EOS_TOKEN]
+        ids = encode_tokens(tokens, stoi)
         sequences.append(ids)
     return sequences
 
@@ -232,6 +333,9 @@ def train(model, train_loader, test_loader, args, vocab_size, device):
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     train_losses = []
     test_losses = []
+    best_test_loss = float("inf")
+    best_epoch = 0
+    patience_counter = 0
 
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -255,12 +359,27 @@ def train(model, train_loader, test_loader, args, vocab_size, device):
         test_losses.append(test_loss)
         print(f"Epoch {epoch:02d} | train loss: {train_loss:.4f} | test loss: {test_loss:.4f}")
 
-    return train_losses, test_losses
+        if test_loss < best_test_loss - args.min_delta:
+            best_test_loss = test_loss
+            best_epoch = epoch
+            patience_counter = 0
+            torch.save(model.state_dict(), args.checkpoint_path)
+            print(f"保存最佳模型到: {Path(args.checkpoint_path).resolve()}")
+        else:
+            patience_counter += 1
+            print(f"验证集 loss 未提升，early stop 计数: {patience_counter}/{args.patience}")
+            if patience_counter >= args.patience:
+                print(f"Early stopping triggered at epoch {epoch:02d}. Best epoch: {best_epoch:02d}, best test loss: {best_test_loss:.4f}")
+                break
+
+    print(f"训练结束，最佳 epoch: {best_epoch:02d}，最佳 test loss: {best_test_loss:.4f}")
+    return train_losses, test_losses, best_epoch, best_test_loss
 
 
 def generate(model, prompt, stoi, itos, args, device, max_new_tokens=60):
     model.eval()
-    ids = encode_text(BOS_TOKEN + prompt, stoi)
+    prompt_tokens = [BOS_TOKEN, args.form_token, args.length_token, *list(prompt)]
+    ids = encode_tokens(prompt_tokens, stoi)
     x = torch.tensor(ids, dtype=torch.long, device=device).unsqueeze(0)
 
     for _ in range(max_new_tokens):
@@ -295,6 +414,13 @@ def parse_args():
     parser.add_argument("--prompt", type=str, default="春")
     parser.add_argument("--generate-len", type=int, default=60)
     parser.add_argument("--loss-plot", type=str, default="loss_curve.png")
+    parser.add_argument("--checkpoint-path", type=str, default="best_model.pt")
+    parser.add_argument("--patience", type=int, default=3)
+    parser.add_argument("--min-delta", type=float, default=1e-4)
+    parser.add_argument("--allowed-line-lengths", type=str, default="5,7")
+    parser.add_argument("--allowed-forms", type=str, default="4,8")
+    parser.add_argument("--target-line-length", type=int, default=5)
+    parser.add_argument("--target-form", type=int, default=4)
     return parser.parse_args()
 
 
@@ -308,6 +434,26 @@ def set_seed(seed):
 def main():
     args = parse_args()
     set_seed(args.seed)
+    if args.patience <= 0:
+        raise ValueError("patience 必须大于 0")
+    if args.min_delta < 0:
+        raise ValueError("min_delta 不能小于 0")
+    allowed_lengths = {int(x) for x in args.allowed_line_lengths.split(",") if x.strip()}
+    allowed_forms = {int(x) for x in args.allowed_forms.split(",") if x.strip()}
+    if not allowed_lengths.issubset({5, 7}):
+        raise ValueError("allowed_line_lengths 只能包含 5 和/或 7")
+    if not allowed_forms.issubset({4, 8}):
+        raise ValueError("allowed_forms 只能包含 4 和/或 8")
+    if args.target_line_length not in {5, 7}:
+        raise ValueError("target_line_length 只能是 5 或 7")
+    if args.target_form not in {4, 8}:
+        raise ValueError("target_form 只能是 4 或 8")
+    if args.target_line_length not in allowed_lengths:
+        raise ValueError("target_line_length 必须包含在 allowed_line_lengths 中")
+    if args.target_form not in allowed_forms:
+        raise ValueError("target_form 必须包含在 allowed_forms 中")
+    args.length_token = LEN5_TOKEN if args.target_line_length == 5 else LEN7_TOKEN
+    args.form_token = JUEJU_TOKEN if args.target_form == 4 else LUSHI_TOKEN
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("使用设备:", device)
@@ -322,7 +468,10 @@ def main():
     print("词表大小:", vocab_size)
     print("词表示例:", chars[:20])
 
-    sequences = build_sequences(data, stoi)
+    filtered_poems, skipped_count = filter_poems(data, allowed_lengths, allowed_forms)
+    print("过滤后保留诗词数:", len(filtered_poems))
+    print("过滤掉的诗词数:", skipped_count)
+    sequences = build_sequences(filtered_poems, stoi)
     random.shuffle(sequences)
 
     split_idx = int(len(sequences) * 0.8)
@@ -358,9 +507,15 @@ def main():
     model = build_model(args, vocab_size, pad_id).to(device)
     print(model)
 
-    train_losses, test_losses = train(model, train_loader, test_loader, args, vocab_size, device)
+    train_losses, test_losses, best_epoch, best_test_loss = train(model, train_loader, test_loader, args, vocab_size, device)
     plot_loss_curves(train_losses, test_losses, args.loss_plot)
     print("loss 曲线已保存到:", Path(args.loss_plot).resolve())
+    if Path(args.checkpoint_path).exists():
+        model.load_state_dict(torch.load(args.checkpoint_path, map_location=device))
+        model.to(device)
+        print(f"已加载最佳模型: epoch {best_epoch:02d}, test loss {best_test_loss:.4f}")
+    else:
+        print("未找到最佳模型文件，将使用当前模型进行生成。")
 
     sample = generate(
         model=model,
